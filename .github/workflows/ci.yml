@@ -39,6 +39,12 @@ jobs:
       TEMPORAL_HOST: localhost:7233
     steps:
       - uses: actions/checkout@v4
+      - name: No local paths in committed files
+        shell: bash
+        run: |
+          if git grep -n '/[U]sers/' -- ':!*.lock'; then
+            echo "Local paths found: write them relative to the repo root."; exit 1
+          fi
 
       - uses: astral-sh/setup-uv@v5
         with:

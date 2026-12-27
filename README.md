@@ -233,9 +233,8 @@ it.
 
 ## Data
 
-The Kaggle credit-card-fraud and IEEE-CIS datasets require authenticated download and
-were not fetchable in this environment (the Kaggle API returns 404 unauthenticated), so
-the model is trained on synthetic data from `ml/generate_synthetic.py`: ~200k labeled
+The Kaggle credit-card-fraud and IEEE-CIS datasets need a Kaggle account to download,
+and I did not use one, so the model is trained on synthetic data from `ml/generate_synthetic.py`: ~200k labeled
 transactions across 500 cards with a ~0.3% fraud rate. Fraud is generated with genuine
 signal — unusual MCC-for-card, amounts 4–15x the card's trailing mean, high velocity
 (within minutes of a prior authorization), and odd-hour timestamps — so the features
