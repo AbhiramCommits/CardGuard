@@ -56,7 +56,8 @@ Whole requests, with k6 ramping to 50 requests a second against four API workers
 | Mixed approve, decline and review | 3,550 | 0 | 20 ms | 67 ms | 205 ms |
 | Retry storm, about 20% repeated requests | 3,549 | 0 | 18 ms | 74 ms | 347 ms |
 
-The retry storm answered 763 repeats from the stored response.
+The retry storm answered 763 repeats from the stored response. I ran both before fixing a bug that stopped
+review and expiry workflows from finishing, so that background work is not part of the load.
 
 ## How it works
 
