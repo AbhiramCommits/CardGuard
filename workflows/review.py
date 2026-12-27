@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import dataclass, field
 
 from temporalio import workflow
-from temporalio.common import VersioningBehavior
 
 from workflows.activities import (
     ACTIVITY_RETRY_POLICY,
@@ -29,7 +28,7 @@ class _Decision:
     note: str = ""
 
 
-@workflow.defn(versioning_behavior=VersioningBehavior.PINNED)
+@workflow.defn
 class ReviewWorkflow:
     def __init__(self):
         self._decision: _Decision | None = None
