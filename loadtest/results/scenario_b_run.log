@@ -313,7 +313,7 @@ retry_storm   [  99% ] 001/060 VUs  1m39.0s/1m40s  49.83 iters/s
 
 running (1m40.0s), 001/060 VUs, 3548 complete and 0 interrupted iterations
 retry_storm   [ 100% ] 001/060 VUs  1m40.0s/1m40s  50.00 iters/s
-time="2026-12-27T06:05:34-08:00" level=error msg="TypeError: Cannot read property 'toFixed' of undefined or null\n\tat summaryFor (file:///Users/abhiramkasireddi/.claude/jobs/e67bbe8f/tmp/w/r1/CardGuard/loadtest/common.js:80:45(109))\n\tat handleSummary (file:///Users/abhiramkasireddi/.claude/jobs/e67bbe8f/tmp/w/r1/CardGuard/loadtest/scenario_b.js:60:20(5))\n" hint="script exception" source=stacktrace
+time="2026-12-27T06:05:34-08:00" level=error msg="TypeError: Cannot read property 'toFixed' of undefined or null\n\tat summaryFor (file://loadtest/common.js:80:45(109))\n\tat handleSummary (file://loadtest/scenario_b.js:60:20(5))\n" hint="script exception" source=stacktrace
 
 
   █ THRESHOLDS 

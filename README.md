@@ -45,7 +45,7 @@ Building the features and scoring one payment:
 |---|---:|---:|---:|
 | No earlier authorizations | 0.04 ms | 0.05 ms | 0.06 ms |
 | 100 earlier authorizations | 0.49 ms | 0.76 ms | 1.39 ms |
-| 1,000 (the limit) earlier authorizations | 4.32 ms | 4.43 ms | 4.54 ms |
+| 1,000 earlier authorizations (the limit) | 4.32 ms | 4.43 ms | 4.54 ms |
 
 The model call itself takes 0.03 ms with the 31 real-data features, the same as with the 9 service features.
 
