@@ -4,6 +4,7 @@ import re
 import pytest
 from sqlalchemy import select
 
+from app.config import TestingConfig
 from app.models import Authorization
 from tests.test_authorization_api import API_HEADERS, _payload, _post
 
@@ -15,9 +16,7 @@ from typing import ClassVar
 
 class _RateLimitedConfig:
     TESTING = True
-    DATABASE_URL = (
-        "postgresql+psycopg://cardguard:cardguard@localhost:5432/cardguard_test"
-    )
+    DATABASE_URL = TestingConfig.DATABASE_URL
     MODEL_PATH = "/nonexistent/cardguard-test-model.joblib"
     API_KEYS: ClassVar[frozenset[str]] = frozenset({"test-key"})
     RATE_LIMIT_PER_KEY = 3

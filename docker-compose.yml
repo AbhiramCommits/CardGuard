@@ -30,7 +30,7 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "tctl --address 127.0.0.1:7233 namespace list > /dev/null 2>&1"]
+      test: ["CMD-SHELL", "temporal operator cluster health --address $$(hostname -i):7233"]
       interval: 10s
       timeout: 5s
       retries: 20

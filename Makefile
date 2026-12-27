@@ -25,10 +25,10 @@ test:
 	uv run pytest --cov=app --cov-report=term-missing
 
 data:
-	uv run python ml/generate_synthetic.py
+	uv run python -m ml.generate_synthetic
 
 train:
-	uv run python ml/train.py
+	uv run python -m ml.train
 
 demo:
 	bash scripts/demo.sh

@@ -1,6 +1,7 @@
 import time
 
 import joblib
+import lightgbm as lgb
 import numpy as np
 import pytest
 from sqlalchemy import select
@@ -8,7 +9,7 @@ from sqlalchemy import select
 from app.config import TestingConfig
 from app.models import Authorization, AuthorizationStatus
 from app.risk.features import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
-from app.risk.model import RiskModel, bucket, risk_model
+from app.risk.model import SCORE_SCALE, RiskModel, bucket, risk_model
 from tests.test_authorization_api import _payload, _post, _postings
 
 
@@ -28,6 +29,7 @@ def _artifact(tmp_path, proba=0.5, low=0.3, high=0.7):
             "model": _StubModel(proba),
             "schema_version": FEATURE_SCHEMA_VERSION,
             "feature_names": FEATURE_NAMES,
+            "score_scale": SCORE_SCALE,
             "threshold_low": low,
             "threshold_high": high,
         },
@@ -88,6 +90,7 @@ def test_schema_mismatch_unloads_model(tmp_path):
             "model": _StubModel(0.9),
             "schema_version": "v0",
             "feature_names": FEATURE_NAMES,
+            "score_scale": SCORE_SCALE,
             "threshold_low": 0.3,
             "threshold_high": 0.7,
         },
@@ -96,6 +99,36 @@ def test_schema_mismatch_unloads_model(tmp_path):
     model = RiskModel(str(path))
     model.load()
     assert model.available is False
+
+
+def test_artifact_without_score_scale_is_refused(tmp_path):
+    """Older artifacts hold thresholds for scores squashed into 0.50 to 0.73."""
+    path = _artifact(tmp_path)
+    artifact = joblib.load(path)
+    del artifact["score_scale"]
+    joblib.dump(artifact, path)
+    model = RiskModel(str(path))
+    model.load()
+    assert model.available is False
+
+
+def test_booster_probability_is_used_as_is(tmp_path):
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(2000, len(FEATURE_NAMES)))
+    booster = lgb.train(
+        {"objective": "binary", "verbosity": -1},
+        lgb.Dataset(x, label=x[:, 0] > 0),
+        num_boost_round=30,
+    )
+    path = _artifact(tmp_path)
+    artifact = joblib.load(path)
+    artifact["model"] = booster
+    joblib.dump(artifact, path)
+    model = RiskModel(str(path))
+    model.load()
+    low = model.score(dict.fromkeys(FEATURE_NAMES, 0.0) | {FEATURE_NAMES[0]: -2.0})
+    high = model.score(dict.fromkeys(FEATURE_NAMES, 0.0) | {FEATURE_NAMES[0]: 2.0})
+    assert low < 0.1 and high > 0.9
 
 
 def test_scoring_latency_p99_under_10ms(tmp_path):

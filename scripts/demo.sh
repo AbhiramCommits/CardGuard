@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-API="http://localhost:8000"
+API="${API_URL:-http://localhost:8000}"
 KEY="dev-key"
 ledger_state() {
   docker compose exec -T postgres psql -U cardguard -d cardguard <<'SQL'
@@ -18,12 +18,13 @@ authz() {
   local amount="$1" mcc="$2"
   curl -sf -X POST "$API/v1/authorizations" \
     -H 'Content-Type: application/json' -H "X-Api-Key: $KEY" \
-    -d "{\"idempotency_key\":\"demo-$(date +%s%N)\",\"card_token\":\"$TOKEN\",\"merchant_name\":\"DEMO MERCHANT\",\"mcc\":\"$mcc\",\"amount_cents\":$amount,\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+    -d "{\"idempotency_key\":\"demo-$(uuidgen)\",\"card_token\":\"$TOKEN\",\"merchant_name\":\"DEMO MERCHANT\",\"mcc\":\"$mcc\",\"amount_cents\":$amount,\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
 }
 
 echo "==> starting the stack"
 docker compose up -d --build
 docker compose run --rm api alembic upgrade head
+until curl -sf "$API/readyz" > /dev/null; do sleep 1; done
 
 if [ "$(docker compose exec -T postgres psql -U cardguard -d cardguard -tAc "SELECT count(*) FROM company")" = "0" ]; then
   echo "==> seeding"
@@ -60,7 +61,7 @@ ledger_state
 echo
 echo "==> 3. REVIEW: shrink the monthly limit so the next transaction is near-limit"
 docker compose exec -T postgres psql -U cardguard -d cardguard \
-  -c "UPDATE spend_policy SET monthly_limit_cents = 4000, per_transaction_limit_cents = 50000 WHERE employee_id = 1" > /dev/null
+  -c "UPDATE spend_policy SET monthly_limit_cents = 6600, per_transaction_limit_cents = 50000 WHERE employee_id = 1" > /dev/null
 RESP=$(authz 3500 5411)
 echo "$RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); print('decision:', d['decision'], '-', d['decision_reason'])"
 RID=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['authorization_id'])")
@@ -88,6 +89,8 @@ ledger_state
 
 echo
 echo "==> 5. HOLD EXPIRY: approve \$10, then let the durable timer release it"
+docker compose exec -T postgres psql -U cardguard -d cardguard \
+  -c "UPDATE spend_policy SET monthly_limit_cents = 100000 WHERE employee_id = 1" > /dev/null
 RESP=$(authz 1000 5411)
 EID=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['authorization_id'])")
 EID_INT=$(docker compose exec -T postgres psql -U cardguard -d cardguard -tAc "SELECT id FROM \"authorization\" WHERE public_id = '$EID'")
