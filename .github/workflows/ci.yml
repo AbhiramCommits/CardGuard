@@ -87,3 +87,23 @@ jobs:
 
       - name: Build image
         run: docker build -f docker/Dockerfile -t cardguard:ci .
+
+      - name: API and worker start in the image
+        run: |
+          docker run --rm cardguard:ci python -c "import wsgi, lightgbm"
+          docker run --rm cardguard:ci python -c "import workflows.worker"
+
+  demos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Train the model that the image serves
+        run: uv run python -m ml.train > /dev/null
+      - name: Lifecycle demo
+        run: bash scripts/demo.sh
+      - name: Crash-recovery demo
+        run: bash scripts/demo_crash_recovery.sh
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --tail 60 api worker temporal

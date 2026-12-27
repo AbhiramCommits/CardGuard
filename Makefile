@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate migrate-new seed test data train demo demo-crash loadtest psql
+.PHONY: train-real up down logs migrate migrate-new seed test data train demo demo-crash loadtest psql
 
 m ?= auto
 
@@ -25,10 +25,13 @@ test:
 	uv run pytest --cov=app --cov-report=term-missing
 
 data:
-	uv run python ml/generate_synthetic.py
+	uv run python -m ml.generate_synthetic
 
 train:
-	uv run python ml/train.py
+	uv run python -m ml.train
+
+train-real:
+	uv run python -m ml.train_ulb
 
 demo:
 	bash scripts/demo.sh

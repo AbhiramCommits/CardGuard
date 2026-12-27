@@ -12,6 +12,8 @@ from app.risk.policy import ReasonCode
 logger = logging.getLogger("cardguard")
 
 DEFAULT_MODEL_PATH = "ml/artifacts/model_v1.joblib"
+# Marks artifacts whose thresholds apply to the model's own probability.
+SCORE_SCALE = "probability"
 
 
 def bucket(proba: float, threshold_low: float, threshold_high: float) -> str:
@@ -46,6 +48,11 @@ class RiskModel:
                     f"artifact schema mismatch: expected {FEATURE_SCHEMA_VERSION} "
                     f"with features {FEATURE_NAMES}, got {schema} with {names}"
                 )
+            if artifact.get("score_scale") != SCORE_SCALE:
+                raise ValueError(
+                    "artifact thresholds are not on the probability scale; "
+                    "retrain with ml/train.py"
+                )
             self._model = artifact["model"]
             self.threshold_low = float(artifact["threshold_low"])
             self.threshold_high = float(artifact["threshold_high"])
@@ -75,8 +82,8 @@ class RiskModel:
         if hasattr(model, "predict_proba"):
             proba = np.asarray(model.predict_proba(vectors))
             return proba[:, 1] if proba.ndim == 2 else proba
-        raw = np.asarray(model.predict(vectors), dtype=float)
-        return 1.0 / (1.0 + np.exp(-raw))
+        # A binary LightGBM booster already returns a probability.
+        return np.asarray(model.predict(vectors), dtype=float)
 
     def score(self, features: dict[str, float]) -> float | None:
         if self._model is None:

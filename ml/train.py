@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -6,17 +7,21 @@ import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (
-    average_precision_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-)
 
 from app.risk.features import (
     FEATURE_NAMES,
     FEATURE_SCHEMA_VERSION,
+    build_features,
     build_features_batch,
+)
+from app.risk.model import SCORE_SCALE, RiskModel
+from ml.evaluation import (
+    evaluate,
+    false_positive_rate_at,
+    fit,
+    recall_at,
+    score_latency_ms,
+    time_split,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -25,252 +30,200 @@ ARTIFACT_PATH = ROOT / "artifacts" / "model_v1.joblib"
 METRICS_PATH = ROOT / "artifacts" / "metrics.json"
 MODEL_CARD_PATH = ROOT.parent / "docs" / "model-card.md"
 
-TRAIN_FRACTION = 0.8
-OBJECTIVE = {"fraud_dollar_recall_target": 0.95, "review_dollar_recall_target": 0.99}
-SEED = 42
-
-LGB_PARAMS = {
-    "objective": "binary",
-    "metric": "auc",
-    "learning_rate": 0.02,
-    "num_leaves": 15,
-    "min_child_samples": 100,
-    "feature_fraction": 0.8,
-    "bagging_fraction": 0.7,
-    "bagging_freq": 1,
-    "reg_lambda": 1.0,
-    "seed": SEED,
-    "verbosity": -1,
-}
+DECLINE_DOLLAR_RECALL = 0.95
+REVIEW_DOLLAR_RECALL = 0.99
+# The only service features that the ULB data can also provide.
+SHARED_FEATURES = ["amount_cents", "hour_sin", "hour_cos"]
 
 
-def _sigmoid(x):
-    return 1.0 / (1.0 + np.exp(-x))
+def threshold_for_dollar_recall(
+    y: np.ndarray, scores: np.ndarray, amounts: np.ndarray, target: float
+) -> float:
+    """Highest threshold that still catches *target* of the fraud dollars."""
+    order = np.argsort(scores[y])[::-1]
+    caught = np.cumsum(amounts[y][order]) / amounts[y].sum()
+    return float(scores[y][order][int(np.searchsorted(caught, target - 1e-12))])
 
 
-def _amount_weighted_recall(y, proba, amounts, threshold):
-    caught = (proba >= threshold) & y
-    return float(np.sum(amounts[caught]) / np.sum(amounts[y])) if y.sum() else 1.0
+def dollar_recall_at(
+    y: np.ndarray, scores: np.ndarray, amounts: np.ndarray, threshold: float
+) -> float:
+    return float(amounts[y & (scores >= threshold)].sum() / amounts[y].sum())
 
 
-def _false_decline_rate(y, proba, threshold):
-    declined = (proba >= threshold) & ~y
-    return float(declined.sum() / (~y).sum()) if (~y).sum() else 0.0
+def risk_step_latency_ms(path: Path, df: pd.DataFrame) -> dict[str, dict]:
+    """Time what one authorization costs: build features, then score.
+
+    The service looks at up to 1,000 earlier authorizations of the card.
+    """
+    model = RiskModel(str(path))
+    model.load()
+    records = [
+        {
+            "ts": row.ts.to_pydatetime(),
+            "amount_cents": row.amount_cents,
+            "mcc": row.mcc,
+            "merchant_name": row.merchant_name,
+        }
+        for row in df.head(1001).itertuples()
+    ]
+    now, timings = records[-1], {}
+    for length in (0, 100, 1000):
+        history = records[:length]
+        samples = []
+        for _ in range(500):
+            started = time.perf_counter()
+            model.score(build_features(now, history))
+            samples.append((time.perf_counter() - started) * 1000)
+        p50, p95, p99 = np.percentile(samples, [50, 95, 99])
+        timings[f"history_{length}"] = {
+            "p50": round(p50, 3),
+            "p95": round(p95, 3),
+            "p99": round(p99, 3),
+        }
+    return timings
 
 
-def _pick_threshold(y, proba, amounts, grid, target):
-    best = 0.0
-    for t in grid:
-        if _amount_weighted_recall(y, proba, amounts, t) >= target:
-            best = t
-    return best
-
-
-def load_data():
+def load_data() -> pd.DataFrame:
     if not DATA_PATH.exists():
         from ml.generate_synthetic import generate
 
         generate()
     df = pd.read_csv(DATA_PATH, dtype={"mcc": str, "card_id": str, "merchant_id": str})
     df["ts"] = pd.to_datetime(df["ts"], format="mixed", utc=True)
-    df = df.sort_values("ts").reset_index(drop=True)
-    return df
+    return df.sort_values("ts").reset_index(drop=True)
 
 
-def evaluate(y, proba, amounts, thresholds):
-    rows = []
-    for t in thresholds:
-        pred = proba >= t
-        rows.append(
-            {
-                "threshold": round(float(t), 3),
-                "precision": round(float(precision_score(y, pred, zero_division=0)), 5),
-                "recall": round(float(recall_score(y, pred, zero_division=0)), 5),
-                "amount_weighted_recall": round(
-                    _amount_weighted_recall(y, proba, amounts, t), 5
-                ),
-                "false_decline_rate": round(_false_decline_rate(y, proba, t), 6),
-            }
-        )
-    return rows
-
-
-def render_model_card(metrics):
-    table_rows = "\n".join(
-        f"| {r['threshold']} | {r['precision']:.5f} | {r['recall']:.5f} | "
-        f"{r['amount_weighted_recall']:.5f} | {r['false_decline_rate']:.4%} |"
-        for r in metrics["threshold_table"]
+def render_model_card(metrics: dict) -> str:
+    data, result = metrics["dataset"], metrics["held_out"]
+    rows = "\n".join(
+        f"| {point['target']:.1%} | {point['actual_on_test']:.2%} | {point['recall']:.1%} |"
+        for point in result["at_false_positive_rate"]
     )
+    operating = metrics["operating_point"]
     return f"""# Model Card: cardguard risk model v1
 
 - **Model**: LightGBM gradient-boosted trees (binary classifier)
-- **Feature schema**: `{metrics["schema_version"]}` — `{", ".join(metrics["feature_names"])}`
+- **Feature schema**: `{metrics["schema_version"]}`: `{", ".join(metrics["feature_names"])}`
 - **Trained at**: {metrics["trained_at"]}
+- **Trained on synthetic data.** The service loads this model. The test on real card
+  fraud is in the README and in `ml/artifacts/ulb_metrics.json`; it does not show that
+  this model works on real cards.
 
 ## Data
 
-{metrics["dataset"]["source"]}
-{metrics["dataset"]["split"]}
-
-| | |
-|---|---|
-| Transactions | {metrics["dataset"]["n_rows"]:,} |
-| Fraudulent | {metrics["dataset"]["n_fraud"]:,} ({metrics["dataset"]["fraud_rate"]:.2%}) |
-| Train rows | {metrics["dataset"]["n_train"]:,} (first {metrics["dataset"]["train_fraction"]:.0%} by time) |
-| Test rows | {metrics["dataset"]["n_test"]:,} (last {metrics["dataset"]["test_fraction"]:.0%} by time) |
+{data["n_rows"]:,} transactions from `ml/generate_synthetic.py`, {data["n_fraud"]:,} fraudulent
+({data["fraud_rate"]:.2%}). Rows are ordered by time: the first 60% train the model, the next 20% stop the
+training and set the thresholds, and the last 20% ({result["test_rows"]:,} rows, {result["test_fraud"]} fraudulent)
+are used only for the numbers below.
 
 ## Features
 
-All features are computed from card history strictly before the transaction timestamp
-(no leakage). `amount_zscore_30d` is the amount z-score against the card's trailing
-30-day mean/std; `mcc_share_30d` is the share of the card's trailing 30-day activity at
-this MCC; `count_1h`/`count_24h` are prior authorizations in trailing windows;
-`seconds_since_last` is the gap to the previous authorization; `hour_sin`/`hour_cos`
-encode time of day; `merchant_new_to_card` is 1 when the card has never seen the merchant.
+All features use card history strictly before the transaction. `amount_zscore_30d` is the
+amount z-score against the card's trailing 30-day mean and standard deviation;
+`mcc_share_30d` is the share of the card's 30-day activity at this MCC; `count_1h` and
+`count_24h` count earlier authorizations; `seconds_since_last` is the gap to the previous
+one; `hour_sin` and `hour_cos` encode the time of day; `merchant_new_to_card` is 1 when the
+card has never used the merchant.
 
-## Held-out metrics (time-ordered split, last {metrics["dataset"]["test_fraction"]:.0%} of data)
+## Held-out results
 
-- Precision @ threshold: {metrics["metrics"]["precision"]}
-- Recall @ threshold: {metrics["metrics"]["recall"]}
-- PR-AUC: {metrics["metrics"]["pr_auc"]}
-- ROC-AUC: {metrics["metrics"]["roc_auc"]}
-- Amount-weighted (fraud-dollar) recall @ threshold: {metrics["metrics"]["fraud_dollar_recall"]}
-- False-decline rate @ threshold: {metrics["metrics"]["false_decline_rate"]}
-  ({metrics["metrics"]["false_decline_count"]:,} legitimate transactions declined out of
-  {metrics["metrics"]["legitimate_test_count"]:,})
+- PR-AUC: {result["pr_auc"]} (95% interval {result["pr_auc_95"][0]} to {result["pr_auc_95"][1]})
+- ROC-AUC: {result["roc_auc"]}
+
+| False-positive rate aimed for | On held-out data | Fraud caught |
+|---:|---:|---:|
+{rows}
 
 ## Operating thresholds
 
-Chosen to minimize false declines subject to catching at least
-{metrics["objective"]["fraud_dollar_recall_target"]:.0%} of fraud dollars on the held-out set.
-
-- `threshold_high` (decline): {metrics["threshold_high"]}
-- `threshold_low` (auto-approve below): {metrics["threshold_low"]} — the highest threshold
-  still catching {metrics["objective"]["review_dollar_recall_target"]:.0%} of fraud dollars;
-  scores between low and high are queued for review.
-
-## Precision / recall vs threshold (held-out)
-
-| threshold | precision | recall | amount-weighted recall | false-decline rate |
-|---|---|---|---|---|
-{table_rows}
+- `threshold_high` (decline): {metrics["threshold_high"]:.4f}, set to catch {DECLINE_DOLLAR_RECALL:.0%} of fraud dollars on the
+  validation rows. On held-out rows it catches {operating["fraud_dollar_recall"]:.1%} of fraud dollars and declines
+  {operating["false_decline_rate"]:.3%} of legitimate transactions ({operating["false_declines"]:,}).
+- `threshold_low` (approve below): {metrics["threshold_low"]:.4f}, set to catch {REVIEW_DOLLAR_RECALL:.0%} of fraud dollars. Scores in
+  between go to a reviewer: {operating["review_rate"]:.2%} of held-out transactions.
 
 ## Known limitations
 
-- Trained on synthetic data (see README "Data" section); real-world distributions differ
-  and the model should be retrained on production traffic before hard declines are enabled.
-- Serving uses the card's most recent 1,000 authorizations for history; cards with very
-  high volume get a truncated trailing window, slightly biasing `*_30d` features.
-- Cold-start cards (no history) score on neutral features: z-score 0, zero counts,
-  merchant-new 1.
+- The synthetic fraud is built from the same signals the features measure, so these
+  numbers say that the pipeline works, not how well it would catch real fraud.
+- Serving uses the card's most recent 1,000 authorizations, so very busy cards get a
+  shorter window than 30 days.
+- Cards with no history score on neutral features: z-score 0, zero counts, merchant new.
 
-## Fairness caveat
+## Fairness
 
-Feature values depend on card tenure and history length, so new employees and new cards
-systematically differ from established ones, which can change false-decline rates across
-groups. This evaluation does not measure per-group outcomes; production deployment must
-monitor false-decline and fraud-capture rates by cardholder segment (e.g. tenure decile,
-company) and re-tune or retrain if disparities appear.
+Feature values depend on how long a card has existed, so new employees and new cards
+differ from established ones. False declines per group were not measured. Measure them by
+card age and company before using a model like this for real decisions.
 """
 
 
-def main():
+def main() -> None:
     df = load_data()
     features = build_features_batch(df)
     y = df["is_fraud"].astype(bool).to_numpy()
     amounts = df["amount_cents"].to_numpy(dtype=float)
+    split = time_split(len(df))
 
-    split_idx = int(len(df) * TRAIN_FRACTION)
-    X_train, X_test = features.iloc[:split_idx], features.iloc[split_idx:]
-    y_train, y_test = y[:split_idx], y[split_idx:]
-    amounts_test = amounts[split_idx:]
-
-    n_neg, n_pos = int((y_train == 0).sum()), int(y_train.sum())
-    params = dict(LGB_PARAMS)
-    params["scale_pos_weight"] = n_neg / max(n_pos, 1)
-
-    train_set = lgb.Dataset(X_train, label=y_train, feature_name=FEATURE_NAMES)
-    valid_set = lgb.Dataset(X_test, label=y_test, feature_name=FEATURE_NAMES)
-    booster = lgb.train(
-        params,
-        train_set,
-        num_boost_round=800,
-        valid_sets=[valid_set],
-        callbacks=[lgb.early_stopping(100), lgb.log_evaluation(100)],
+    booster = fit(features, y, split)
+    scores = np.asarray(booster.predict(features))
+    val, test = split.validation, split.test
+    threshold_high, threshold_low = (
+        threshold_for_dollar_recall(y[val], scores[val], amounts[val], target)
+        for target in (DECLINE_DOLLAR_RECALL, REVIEW_DOLLAR_RECALL)
     )
+    shared = features[SHARED_FEATURES]
+    shared_scores = np.asarray(fit(shared, y, split).predict(shared))
+    in_review = (scores[test] >= threshold_low) & (scores[test] < threshold_high)
 
-    proba = _sigmoid(booster.predict(X_test, num_iteration=booster.best_iteration))
-
-    grid = np.round(np.arange(0.01, 1.0, 0.01), 2)
-    threshold_high = _pick_threshold(
-        y_test, proba, amounts_test, grid, OBJECTIVE["fraud_dollar_recall_target"]
-    )
-    threshold_low = _pick_threshold(
-        y_test, proba, amounts_test, grid, OBJECTIVE["review_dollar_recall_target"]
-    )
-
-    pred = proba >= threshold_high
     metrics = {
         "schema_version": FEATURE_SCHEMA_VERSION,
         "feature_names": FEATURE_NAMES,
-        "trained_at": datetime.now(UTC).isoformat(),
+        "trained_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "model_library": f"lightgbm {lgb.__version__}",
         "dataset": {
-            "source": "Synthetic transactions generated by ml/generate_synthetic.py "
-            "(Kaggle credit-card-fraud and IEEE-CIS datasets need a Kaggle "
-            "account to download and were not used).",
-            "split": "Time-based split: rows ordered by transaction timestamp; the first "
-            "80% train, the last 20% held out. No shuffling.",
+            "source": "synthetic, ml/generate_synthetic.py",
             "n_rows": len(df),
             "n_fraud": int(y.sum()),
             "fraud_rate": float(y.mean()),
-            "n_train": split_idx,
-            "n_test": len(df) - split_idx,
-            "train_fraction": TRAIN_FRACTION,
-            "test_fraction": 1 - TRAIN_FRACTION,
+            "median_fraud_amount_cents": float(np.median(amounts[y])),
+            "median_legitimate_amount_cents": float(np.median(amounts[~y])),
         },
-        "metrics": {
-            "precision": round(
-                float(precision_score(y_test, pred, zero_division=0)), 5
-            ),
-            "recall": round(float(recall_score(y_test, pred, zero_division=0)), 5),
-            "pr_auc": round(float(average_precision_score(y_test, proba)), 5),
-            "roc_auc": round(float(roc_auc_score(y_test, proba)), 5),
+        "held_out": evaluate(y, scores, split),
+        "held_out_amount_and_hour_only": evaluate(y, shared_scores, split),
+        "threshold_high": threshold_high,
+        "threshold_low": threshold_low,
+        "operating_point": {
             "fraud_dollar_recall": round(
-                _amount_weighted_recall(y_test, proba, amounts_test, threshold_high), 5
+                dollar_recall_at(y[test], scores[test], amounts[test], threshold_high),
+                4,
             ),
+            "fraud_recall": round(recall_at(y[test], scores[test], threshold_high), 4),
             "false_decline_rate": round(
-                _false_decline_rate(y_test, proba, threshold_high), 6
+                false_positive_rate_at(y[test], scores[test], threshold_high), 6
             ),
-            "false_decline_count": int(((proba >= threshold_high) & ~y_test).sum()),
-            "legitimate_test_count": int((~y_test).sum()),
+            "false_declines": int((scores[test][~y[test]] >= threshold_high).sum()),
+            "review_rate": round(float(in_review.mean()), 5),
         },
-        "threshold_high": float(threshold_high),
-        "threshold_low": float(threshold_low),
-        "objective": OBJECTIVE,
-        "threshold_table": evaluate(
-            y_test, proba, amounts_test, np.arange(0.05, 1.0, 0.05)
-        ),
+        "score_latency_ms": score_latency_ms(booster, features),
     }
-
     artifact = {
         "model": booster,
         "schema_version": FEATURE_SCHEMA_VERSION,
         "feature_names": FEATURE_NAMES,
-        "threshold_low": float(threshold_low),
-        "threshold_high": float(threshold_high),
+        "score_scale": SCORE_SCALE,
+        "threshold_low": threshold_low,
+        "threshold_high": threshold_high,
         "trained_at": metrics["trained_at"],
         "model_library": metrics["model_library"],
     }
-
     ARTIFACT_PATH.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(artifact, ARTIFACT_PATH)
+    metrics["risk_step_latency_ms"] = risk_step_latency_ms(ARTIFACT_PATH, df)
     METRICS_PATH.write_text(json.dumps(metrics, indent=2) + "\n")
     MODEL_CARD_PATH.write_text(render_model_card(metrics))
-
-    print(json.dumps(metrics["metrics"], indent=2))
-    print(f"threshold_high={threshold_high} threshold_low={threshold_low}")
-    print(f"artifact -> {ARTIFACT_PATH}")
+    print(json.dumps(metrics, indent=2))
 
 
 if __name__ == "__main__":

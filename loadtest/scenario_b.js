@@ -39,7 +39,7 @@ export const options = {
 export default async function () {
   const { payload } = buildRequest(config, REPLAY_RATE);
   const response = await post(
-    'http://localhost:8000/v1/authorizations',
+    `${__ENV.API_URL || 'http://localhost:8000'}/v1/authorizations`,
     JSON.stringify(payload),
     {
       headers: {

@@ -1,7 +1,6 @@
 import asyncio
 
 from temporalio import workflow
-from temporalio.common import VersioningBehavior
 
 from workflows.activities import (
     ACTIVITY_RETRY_POLICY,
@@ -10,7 +9,7 @@ from workflows.activities import (
 )
 
 
-@workflow.defn(versioning_behavior=VersioningBehavior.PINNED)
+@workflow.defn
 class HoldExpiryWorkflow:
     @workflow.run
     async def run(
